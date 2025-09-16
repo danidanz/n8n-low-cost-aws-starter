@@ -1,0 +1,22 @@
+# Local environment files
+.env
+.env.*
+config/*.env
+
+# Credentials and secrets
+*.pem
+*recovery*
+
+# Terraform (if used alongside)
+*.tfstate
+*.tfstate.backup
+.terraform/
+
+# Editor/OS
+.DS_Store
+.idea/
+.vscode/
+
+# Node (not used by default, but common)
+node_modules/
+

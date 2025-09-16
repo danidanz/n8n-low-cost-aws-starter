@@ -1,0 +1,420 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: Ephemeral n8n (ARM) + Nginx with Route53 DNS-01; attach existing gp3; create Route53 A record
+
+Parameters:
+  VpcId: { Type: String, Description: Existing VPC ID }
+  SubnetId: { Type: String, Description: Subnet in target AZ }
+  InstanceType: { Type: String, Default: t4g.small }
+  N8nImageTag:
+    Type: String
+    Default: 1.110.1
+    Description: n8n Docker image tag to run
+  N8nBlockEnvAccessInNode:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true','false']
+    Description: Set N8N_BLOCK_ENV_ACCESS_IN_NODE (true to block env access in Code/expressions)
+  GenericTimezone:
+    Type: String
+    Default: Asia/Singapore
+    Description: Value for GENERIC_TIMEZONE env var inside n8n
+  Tz:
+    Type: String
+    Default: Asia/Singapore
+    Description: Value for TZ env var inside n8n
+  CertbotEmail:
+    Type: String
+    Default: ""
+    Description: Email address for Certbot (leave blank to use fallback)
+  EncryptionKey:
+    Type: String
+    Default: ""
+    Description: Optional. If empty, one will be generated and persisted to the data volume.
+  KeyName:
+    Type: String
+    Default: ""
+    Description: Optional EC2 KeyPair name (leave blank to rely on SSM)
+  AllowedIpCidr:
+    Type: String
+    Description: Your VPN IP/CIDR
+  ExistingVolumeId:
+    Type: String
+    Description: VolumeId from the persistent n8n-data stack
+  RecordName:
+    Type: String
+    Description: FQDN to publish in Route53 (A record)
+  HostedZoneId:
+    Type: String
+    Description: HostedZoneId of your hosted zone
+  AllocateEip:
+    Type: String
+    AllowedValues: ["true", "false"]
+    Default: "true"
+  ExistingAllocationId:
+    Type: String
+    Default: ""
+    Description: Optional. AllocationId (eipalloc-xxxx) for an existing EIP. If empty and AllocateEip=true, a new EIP is allocated.
+
+  UbuntuAmiArm:
+    Type: "AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>"
+    Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id
+
+Conditions:
+  HasKey: !Not [!Equals [!Ref KeyName, ""]]
+  WantEip: !Equals [!Ref AllocateEip, "true"]
+  HaveExistingEip:
+    !And [
+      !Equals [!Ref AllocateEip, "true"],
+      !Not [!Equals [!Ref ExistingAllocationId, ""]],
+    ]
+  WantEipAndNoExistingEip:
+    !And [!Condition WantEip, !Not [!Condition HaveExistingEip]]
+  NotWantEip: !Not [!Condition WantEip]
+
+Resources:
+  InstanceSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: n8n SG (locked to VPN IP)
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 22, ToPort: 22, CidrIp: !Ref AllowedIpCidr }
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: !Ref AllowedIpCidr }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: !Ref AllowedIpCidr }
+      SecurityGroupEgress:
+        - { IpProtocol: -1, CidrIp: 0.0.0.0/0 }
+
+  Ec2Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: Route53Dns01ForCaddy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ChangeRecordsForThisZone
+                Effect: Allow
+                Action:
+                  - route53:ChangeResourceRecordSets
+                  - route53:ListResourceRecordSets
+                Resource: !Sub arn:aws:route53:::hostedzone/${HostedZoneId}
+              - Sid: GetHostedZoneInfo
+                Effect: Allow
+                Action: route53:GetHostedZone
+                Resource: !Sub arn:aws:route53:::hostedzone/${HostedZoneId}
+              - Sid: CertbotDiscoveryHelpers
+                Effect: Allow
+                Action:
+                  - route53:ListHostedZones
+                  - route53:ListHostedZonesByName
+                  - route53:GetChange
+                Resource: "*"
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: { Roles: [!Ref Ec2Role] }
+
+  N8nInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      IamInstanceProfile: !Ref InstanceProfile
+      ImageId: !Ref UbuntuAmiArm
+      InstanceType: !Ref InstanceType
+      KeyName: !If [HasKey, !Ref KeyName, !Ref AWS::NoValue]
+      NetworkInterfaces:
+        - AssociatePublicIpAddress: true
+          DeviceIndex: 0
+          GroupSet: [!Ref InstanceSG]
+          SubnetId: !Ref SubnetId
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs: { VolumeSize: 12, VolumeType: gp3 }
+      UserData:
+        Fn::Base64: !Sub |
+          #!/usr/bin/env bash
+          set -euxo pipefail
+
+          # Base
+          apt-get update
+          apt-get install -y ca-certificates curl gnupg lsb-release unzip build-essential git
+
+          # Docker
+          install -m 0755 -d /etc/apt/keyrings
+          curl -fsSL https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo $VERSION_CODENAME) stable" \
+            > /etc/apt/sources.list.d/docker.list
+          apt-get update && apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
+          usermod -aG docker ubuntu
+          systemctl enable --now docker || true
+          # Wait for Docker daemon to be ready
+          for i in {1..30}; do
+            if docker info >/dev/null 2>&1; then echo "Docker is ready"; break; fi
+            echo "Waiting for Docker daemon..."; sleep 2;
+          done
+
+          # SSM Agent (for Session Manager when no SSH key)
+          if ! systemctl is-active --quiet amazon-ssm-agent && ! systemctl is-active --quiet snap.amazon-ssm-agent.amazon-ssm-agent; then
+            apt-get install -y amazon-ssm-agent || snap install amazon-ssm-agent --classic || true
+            systemctl enable --now amazon-ssm-agent || systemctl enable --now snap.amazon-ssm-agent.amazon-ssm-agent || true
+          fi
+
+          # Data volume (wait for attachment, then mount)
+          DEV=/dev/nvme1n1
+          for i in {1..60}; do
+            if [ -b "$DEV" ]; then break; fi
+            echo "Waiting for data volume $DEV..."
+            sleep 5
+          done
+          if [ -b "$DEV" ]; then
+            if ! blkid "$DEV" >/dev/null 2>&1; then mkfs -t ext4 "$DEV"; fi
+            mkdir -p /mnt/n8n-data/{.n8n,files}
+            grep -q "$DEV /mnt/n8n-data" /etc/fstab || echo "$DEV /mnt/n8n-data ext4 defaults,nofail 0 2" >> /etc/fstab
+            mount -a
+            # Ensure ownership for n8n container user (uid:gid 1000:1000)
+            chown -R 1000:1000 /mnt/n8n-data/.n8n /mnt/n8n-data/files || true
+
+            # Ensure a stable encryption key exists and create an env file for n8n
+            KEY_FILE="/mnt/n8n-data/.n8n/encryption_key"
+            if [ -n "${EncryptionKey}" ]; then
+              KEY="${EncryptionKey}"
+              printf "%s" "$KEY" > "$KEY_FILE"
+            else
+              if [ -s "$KEY_FILE" ]; then KEY="$(cat "$KEY_FILE")"; else KEY="$(openssl rand -hex 32)"; printf "%s" "$KEY" > "$KEY_FILE"; fi
+            fi
+            chown 1000:1000 "$KEY_FILE" && chmod 600 "$KEY_FILE"
+            printf "%s\n" \
+              "N8N_HOST=${RecordName}" \
+              "N8N_PROTOCOL=https" \
+              "N8N_PORT=5678" \
+              "N8N_EDITOR_BASE_URL=https://${RecordName}" \
+              "N8N_ENCRYPTION_KEY=$KEY" \
+              "DB_SQLITE_POOL_SIZE=2" \
+              "N8N_RUNNERS_ENABLED=true" \
+              "N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS=true" \
+              "N8N_PROXY_HOPS=1" \
+              "GENERIC_TIMEZONE=${GenericTimezone}" \
+              "TZ=${Tz}" \
+              "N8N_BLOCK_ENV_ACCESS_IN_NODE=${N8nBlockEnvAccessInNode}" \
+              > /etc/n8n.env
+          else
+            echo "WARNING: Data volume $DEV not found after waiting; continuing without mount"
+          fi
+
+          # Nginx + Certbot (Route53 DNS-01)
+          apt-get update
+          apt-get install -y nginx certbot python3-certbot-dns-route53 openssl
+          # Region exports are not required for Route53 DNS-01 via certbot
+          # export AWS_REGION=${AWS::Region}
+          # export AWS_DEFAULT_REGION=${AWS::Region}
+          EMAIL="${CertbotEmail}"
+          if [ -z "$EMAIL" ]; then EMAIL="noreply@example.com"; fi
+          # Allow some time for IAM role propagation (no awscli on instance)
+          sleep 10
+          # Persistent certs location on the data volume
+          CERT_BASE="/mnt/n8n-data/.n8n/certs"
+          LE_CONF_DIR="$CERT_BASE/letsencrypt"
+          LE_WORK_DIR="$CERT_BASE/work"
+          LE_LOGS_DIR="$CERT_BASE/logs"
+          LE_LIVE_DIR="$LE_CONF_DIR/live/${RecordName}"
+          install -d "$LE_CONF_DIR" "$LE_WORK_DIR" "$LE_LOGS_DIR" "$LE_LIVE_DIR"
+
+          is_cert_valid() {
+            local cert="$1"; local min_secs="$2"
+            [ -s "$cert" ] || return 1
+            local not_after exp now remain
+            not_after="$(openssl x509 -in "$cert" -noout -enddate 2>/dev/null | cut -d= -f2 || true)"
+            [ -n "$not_after" ] || return 1
+            exp="$(date -u -d "$not_after" +%s 2>/dev/null || echo 0)"
+            now="$(date -u +%s)"
+            remain=$((exp - now))
+            # Avoid CloudFormation !Sub parsing pitfalls; do not use bash default forms here
+            local threshold="$min_secs"; [ -n "$threshold" ] || threshold=604800
+            [ "$remain" -gt "$threshold" ] # default > 7 days
+          }
+
+          if is_cert_valid "$LE_LIVE_DIR/fullchain.pem" 604800; then
+            echo "Existing certificate is valid; skipping issuance"
+          else
+            echo "No valid certificate found; attempting issuance with Route53 DNS-01"
+            for i in {1..2}; do
+              certbot certonly \
+                --non-interactive --agree-tos -m "$EMAIL" \
+                --dns-route53 -d ${RecordName} \
+                --config-dir "$LE_CONF_DIR" --work-dir "$LE_WORK_DIR" --logs-dir "$LE_LOGS_DIR" && break
+              echo "Certbot attempt $i failed; retrying shortly..."; sleep 10;
+            done
+          fi
+
+          # Ensure cert files exist; if not, create a temporary self-signed cert in persistent path
+          if [ ! -s "$LE_LIVE_DIR/fullchain.pem" ] || [ ! -s "$LE_LIVE_DIR/privkey.pem" ]; then
+            echo "Certificate not present; creating temporary self-signed cert"
+            install -d "$LE_LIVE_DIR"
+            openssl req -x509 -nodes -days 7 -newkey rsa:2048 \
+              -subj "/CN=${RecordName}" \
+              -keyout "$LE_LIVE_DIR/privkey.pem" \
+              -out "$LE_LIVE_DIR/fullchain.pem"
+          fi
+
+          # Nginx configuration for n8n
+          cat >/etc/nginx/sites-available/n8n <<'NGINX'
+          server {
+            listen 80;
+            server_name ${RecordName};
+            return 301 https://$host$request_uri;
+          }
+
+          server {
+            listen 443 ssl http2;
+            server_name ${RecordName};
+
+            ssl_certificate     /mnt/n8n-data/.n8n/certs/letsencrypt/live/${RecordName}/fullchain.pem;
+            ssl_certificate_key /mnt/n8n-data/.n8n/certs/letsencrypt/live/${RecordName}/privkey.pem;
+            ssl_session_timeout 1d;
+            ssl_session_cache shared:SSL:10m;
+            ssl_protocols TLSv1.2 TLSv1.3;
+            ssl_ciphers HIGH:!aNULL:!MD5;
+
+            location / {
+              proxy_pass http://127.0.0.1:5678;
+              proxy_http_version 1.1;
+              proxy_set_header Host $host;
+              proxy_set_header X-Real-IP $remote_addr;
+              proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+              proxy_set_header X-Forwarded-Proto https;
+              proxy_set_header Upgrade $http_upgrade;
+              proxy_set_header Connection "upgrade";
+            }
+          }
+          NGINX
+          ln -sf /etc/nginx/sites-available/n8n /etc/nginx/sites-enabled/n8n
+          # Remove default site if present to avoid conflicts
+          [ -e /etc/nginx/sites-enabled/default ] && rm -f /etc/nginx/sites-enabled/default || true
+          # Define $connection_upgrade map to avoid unknown variable errors in any included configs
+          cat >/etc/nginx/conf.d/upgrade.conf <<'UPMAP'
+          map $http_upgrade $connection_upgrade {
+            default upgrade;
+            ""      close;
+          }
+          UPMAP
+          systemctl enable --now nginx
+          nginx -t && systemctl reload nginx || (echo "Nginx reload failed; showing config test" && nginx -t)
+
+          # Certbot renewal hook to reload nginx after renewal (persistent path)
+          install -d "$LE_CONF_DIR/renewal-hooks/deploy"
+          cat >"$LE_CONF_DIR/renewal-hooks/deploy/reload-nginx.sh" <<'HOOK'
+          #!/usr/bin/env bash
+          systemctl reload nginx || true
+          HOOK
+          chmod +x "$LE_CONF_DIR/renewal-hooks/deploy/reload-nginx.sh"
+
+          # n8n service (robust systemd unit)
+          cat >/etc/systemd/system/n8n.service <<'EOS'
+          [Unit]
+          Description=n8n via Docker (ARM)
+          After=network-online.target docker.service
+          Wants=network-online.target
+          RequiresMountsFor=/mnt/n8n-data
+          ConditionPathExists=/etc/n8n.env
+
+          [Service]
+          Restart=always
+          RestartSec=5s
+          ExecStartPre=/usr/bin/chown -R 1000:1000 /mnt/n8n-data/.n8n /mnt/n8n-data/files
+          ExecStartPre=-/usr/bin/docker rm -f n8n
+          ExecStartPre=/usr/bin/docker pull docker.io/n8nio/n8n:${N8nImageTag}
+          EnvironmentFile=/etc/n8n.env
+          ExecStart=/usr/bin/docker run --name n8n \
+            -p 127.0.0.1:5678:5678 \
+            --env-file /etc/n8n.env \
+            -v /mnt/n8n-data/.n8n:/home/node/.n8n \
+            -v /mnt/n8n-data/files:/files \
+            docker.io/n8nio/n8n:${N8nImageTag}
+          ExecStop=/usr/bin/docker rm -f n8n
+          [Install]
+          WantedBy=multi-user.target
+          EOS
+
+          systemctl daemon-reload
+          systemctl enable --now n8n
+
+  AttachData:
+    Type: AWS::EC2::VolumeAttachment
+    Properties:
+      Device: /dev/sdf
+      InstanceId: !Ref N8nInstance
+      VolumeId: !Ref ExistingVolumeId
+
+  # EIP handling
+  EipAssocExisting:
+    Type: AWS::EC2::EIPAssociation
+    Condition: HaveExistingEip
+    Properties:
+      AllocationId: !Ref ExistingAllocationId
+      InstanceId: !Ref N8nInstance
+
+  EipNew:
+    Type: AWS::EC2::EIP
+    Condition: WantEipAndNoExistingEip
+    Properties: { Domain: vpc }
+
+  EipAssocNew:
+    Type: AWS::EC2::EIPAssociation
+    Condition: WantEipAndNoExistingEip
+    Properties:
+      AllocationId: !GetAtt EipNew.AllocationId
+      InstanceId: !Ref N8nInstance
+
+  # A record choices
+  ARecordExistingEip:
+    Type: AWS::Route53::RecordSet
+    Condition: HaveExistingEip
+    DependsOn: EipAssocExisting
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref RecordName
+      Type: A
+      TTL: 60
+      ResourceRecords:
+        - !GetAtt N8nInstance.PublicIp
+
+  ARecordNewEip:
+    Type: AWS::Route53::RecordSet
+    Condition: WantEipAndNoExistingEip
+    DependsOn: EipAssocNew
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref RecordName
+      Type: A
+      TTL: 60
+      ResourceRecords:
+        - !GetAtt EipNew.PublicIp
+
+  ARecordNoEip:
+    Type: AWS::Route53::RecordSet
+    Condition: NotWantEip
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref RecordName
+      Type: A
+      TTL: 60
+      ResourceRecords:
+        - !GetAtt N8nInstance.PublicIp
+
+Outputs:
+  PublicIP:
+    Value: !If
+      - HaveExistingEip
+      - !GetAtt N8nInstance.PublicIp
+      - !If [WantEip, !GetAtt EipNew.PublicIp, !GetAtt N8nInstance.PublicIp]
+  N8nURL:
+    Value: !Sub "https://${RecordName}"
+## n8n-run (EC2 + Nginx + Certbot + Route 53)
+## Notes: Route 53 DNS-01 via IAM role; certs persist under /mnt/n8n-data/.n8n/certs

@@ -1,0 +1,26 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Persistent gp3 data volume for n8n (Retain on delete)
+
+Parameters:
+  DataVolumeSizeGiB:
+    Type: Number
+    Default: 30
+  AvailabilityZone:
+    Type: String
+    Description: AZ where you will run the instance (must match the Subnet in the run stack)
+
+Resources:
+  N8nDataVolume:
+    Type: AWS::EC2::Volume
+    Properties:
+      AvailabilityZone: !Ref AvailabilityZone
+      Size: !Ref DataVolumeSizeGiB
+      VolumeType: gp3
+    DeletionPolicy: Retain
+
+Outputs:
+  VolumeId:
+    Value: !Ref N8nDataVolume
+    Description: Reuse this when launching the run stack
+## n8n-data (persistent EBS gp3)
+## Notes: Retain on delete. Provide AvailabilityZone matching your run instance.
